@@ -1,0 +1,6 @@
+Encapsulation: Keep data and methods together in one class and hide internal details, exposing only the necessary interface.
+Inheritance: Let a subclass receive fields and behaviors from a superclass to reduce duplication and form a hierarchy.
+Polymorphism: Use a common interface/superclass reference to call overridden behaviors of different subclasses at runtime; overloading is resolved at compile time by signature.
+Question 1 : Class A defines f(Object) and f(Number). Class B extends A and overrides f(Number). You hold an A-typed reference to a B object and call f(null). Which signature is chosen at overload time, which class’s body runs at runtime, and why?
+Question 2 : Now B also adds an overload f(Integer) (still overriding f(Number)). With the same A-typed reference, you call f(null) again. Does f(Integer) even enter the overload set here? Which method ultimately executes, and why?
+Question 3 : You rebind the same object into a B-typed variable and call f(null) once more. What changes in the overload step compared to Q2, and which concrete method body runs now? Explain in one or two sentences. 

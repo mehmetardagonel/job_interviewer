@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>LiveKit AI Voice Agent Demo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --bg:#0f1115; --card:#171923; --muted:#9aa4b2; --fg:#e6e8ee; --accent:#4f8cff; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    .wrap { max-width: 980px; margin: 28px auto; padding: 0 14px; }
+    .card { background: var(--card); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:10px 0; }
+    label { font-size: 14px; color: var(--muted); }
+    input, button, select { background:#0c0e14; color:var(--fg); border:1px solid #222635; border-radius:10px; padding:8px 10px; height:36px; }
+    input { min-width: 180px; }
+    button { cursor:pointer; }
+    button.primary { background: var(--accent); border:none; }
+    button.ghost { background: transparent; }
+    button[disabled] { opacity:.6; cursor:not-allowed; }
+    .hint { color:var(--muted); font-size:12px; }
+    pre { background:#0c0e14; border:1px solid #222635; border-radius:10px; padding:10px; overflow:auto; max-height:280px; }
+    .vizWrap { display:flex; align-items:center; gap:16px; }
+    .blob { width: 80px; height: 80px; border-radius: 50%; background: radial-gradient(closest-side, #7aa8ff, #4f8cff60); transform: scale(0.9); transition: transform .08s linear; }
+    canvas { width:100%; height:120px; background:#0b0d12; border:1px solid #222635; border-radius:12px; }
+    .statusDot { display:inline-block; width:10px; height:10px; border-radius:999px; background:#777; vertical-align:middle; margin-left:6px;}
+    .statusDot.on { background:#36c275; }
+    ul { margin: 0; padding-left: 18px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>LiveKit AI Voice Agent Demo</h2>
+
+    <div class="card">
+      <div class="row">
+        <label>Room</label>
+        <input id="room" value="my-room" />
+        <label>Agent Identity (optional)</label>
+        <input id="agentId" placeholder="agent-123" />
+        <label>Your ID</label>
+        <input id="viewerId" placeholder="auto" />
+      </div>
+      <div class="row">
+        <button id="btnJoin" class="primary">Join & Start Agent</button>
+        <button id="btnLeave" class="ghost" disabled>Leave</button>
+        <button id="btnMute" class="ghost" disabled>Mic: On</button>
+        <span class="hint">Join to create room, dispatch agent, request microphone permission and start conversation.</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong>Status</strong>:
+          <span id="state">Ready</span>
+          <span id="dot" class="statusDot"></span>
+        </div>
+        <div class="row">
+          <label class="hint">Agent/room information</label>
+          <button id="btnRefresh" class="ghost">Refresh status</button>
+        </div>
+      </div>
+      <pre id="statusJson">(no data)</pre>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 8px;">AI Voice Visualizer</h3>
+      <div class="vizWrap">
+        <div id="blob" class="blob" title="Grows/shrinks based on AI voice level"></div>
+        <canvas id="viz" width="700" height="120"></canvas>
+      </div>
+      <div class="row"><span class="hint">Subscribes to AI (agent) voice. Bars and blob animate based on audio level.</span></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 8px 8px 0;">Log</h3>
+      <pre id="log">(no events)</pre>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 8px 8px 0;">Stats</h3>
+      <p>LLM Calls: <span id="llm_calls">0</span></p>
+      <p>DB Writes: <span id="db_writes">0</span></p>
+      <button id="btnGetStats" class="ghost">Get Stats</button>
+    </div>
+  </div>
+
+  <!-- WSS'i Flask'tan al -->
+  <script>window.LK_WSS = "{{ wss|e or '' }}";</script>
+  <!-- LiveKit JS SDK (UMD) -->
+  <script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+
+  <script>
+    // ---------- helpers ----------
+    const els = {
+      room: document.getElementById('room'),
+      agentId: document.getElementById('agentId'),
+      viewerId: document.getElementById('viewerId'),
+      btnJoin: document.getElementById('btnJoin'),
+      btnLeave: document.getElementById('btnLeave'),
+      btnMute: document.getElementById('btnMute'),
+      status: document.getElementById('state'),
+      dot: document.getElementById('dot'),
+      statusJson: document.getElementById('statusJson'),
+      log: document.getElementById('log'),
+      viz: document.getElementById('viz'),
+      blob: document.getElementById('blob'),
+      btnRefresh: document.getElementById('btnRefresh'),
+      llm_calls: document.getElementById('llm_calls'),
+      db_writes: document.getElementById('db_writes'),
+      btnGetStats: document.getElementById('btnGetStats'),
+    };
+
+    function logln(...args){
+      const s = args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
+      els.log.textContent = (els.log.textContent + '\n' + s).trim();
+    }
+    function showStatus(obj){
+      els.statusJson.textContent = JSON.stringify(obj, null, 2);
+    }
+    async function call(path, method='GET', payload=null){
+      const opt = { method, headers: {} };
+      if (payload){ opt.headers['Content-Type']='application/json'; opt.body = JSON.stringify(payload); }
+      const res = await fetch(path, opt);
+      const text = await res.text();
+      try { return { ok: res.ok, status: res.status, json: JSON.parse(text) }; }
+      catch { return { ok: res.ok, status: res.status, text }; }
+    }
+    const LK = window.LivekitClient || window.LiveKit || null;
+
+    // ---------- audio viz ----------
+    let audioCtx, analyser, dataArray, rafId;
+    function ensureAudioCtx(){
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new Ctx();
+      }
+      if (!analyser){
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        dataArray = new Uint8Array(analyser.frequencyBinCount);
+      }
+      return audioCtx;
+    }
+    function hookRemoteAudioToViz(audioEl){
+      try{
+        ensureAudioCtx();
+        const source = audioCtx.createMediaElementSource(audioEl);
+        source.connect(analyser);
+        // sesi hem duy hem analiz et
+        source.connect(audioCtx.destination);
+        startVizLoop();
+      }catch(e){ logln('viz hook error:', e); }
+    }
+    function startVizLoop(){
+      cancelAnimationFrame(rafId);
+      const ctx = els.viz.getContext('2d');
+      const W = els.viz.width, H = els.viz.height;
+      function draw(){
+        analyser.getByteFrequencyData(dataArray);
+        ctx.clearRect(0,0,W,H);
+        // draw bars
+        const bars = 40, step = Math.floor(dataArray.length / bars);
+        let avgAmp = 0;
+        for (let i=0;i<bars;i++){
+          const v = dataArray[i*step] / 255;
+          avgAmp += v;
+          const barH = v * H;
+          ctx.fillStyle = '#4f8cff';
+          const x = (i / bars) * W;
+          ctx.fillRect(x, H - barH, (W/bars)-2, barH);
+        }
+        avgAmp /= bars;
+        // blob scale
+        const s = 0.85 + avgAmp * 0.6;
+        els.blob.style.transform = `scale(${s.toFixed(3)})`;
+        rafId = requestAnimationFrame(draw);
+      }
+      draw();
+    }
+
+    // ---------- LiveKit join/publish ----------
+    let room = null;
+    let micEnabled = false;
+
+    function wssUrl(){
+      if (window.LK_WSS && /^wss?:\/\//.test(window.LK_WSS)) return window.LK_WSS;
+      return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+    }
+
+    async function enableMic(){
+      // microphone permission
+      try {
+        if (room?.localParticipant?.setMicrophoneEnabled) {
+          await room.localParticipant.setMicrophoneEnabled(true);
+          micEnabled = true;
+          els.btnMute.textContent = 'Mic: On';
+          return;
+        }
+      } catch (e) {
+        logln('setMicrophoneEnabled failed, fallback...', e);
+      }
+      // fallback: createLocalTracks
+      const tracks = await LK.createLocalTracks({ audio:true });
+      for (const t of tracks) await room.localParticipant.publishTrack(t);
+      micEnabled = true;
+      els.btnMute.textContent = 'Mic: On';
+    }
+
+    function bindRoomEvents(r){
+      r
+        .on(LK.RoomEvent.ParticipantConnected, (p)=>{
+          logln('joined:', p.identity);
+        })
+        .on(LK.RoomEvent.ParticipantDisconnected, (p)=>{
+          logln('left:', p.identity);
+        })
+        .on(LK.RoomEvent.TrackSubscribed, (track, pub, participant)=>{
+          if (track.kind === 'audio') {
+            const a = document.createElement('audio');
+            a.autoplay = true; a.controls = false; a.muted = false; a.playsInline = true;
+            track.attach(a);
+            // Assume AI voice: if remote and identity starts with "agent"
+            if (!participant.isLocal && /^agent/i.test(participant.identity || '')) {
+              hookRemoteAudioToViz(a);
+            }
+          }
+        })
+        .on(LK.RoomEvent.TrackUnsubscribed, (track, pub, participant)=>{ /* noop */ });
+    }
+
+    async function joinFlow(){
+      if (!LK) { logln('LiveKit SDK not loaded'); return; }
+      if (room) return;
+
+      // 1) ensure room exists
+      const roomName = (els.room.value || 'my-room').trim();
+      await call('/connect_room', 'POST', { room: roomName });
+
+      // 2) agent dispatch (send id if provided)
+      const payload = { room: roomName };
+      const aid = (els.agentId.value || '').trim();
+      if (aid) payload.identity = aid;
+      await call('/start_agent', 'POST', payload);
+
+      // 3) get token (user id)
+      const viewer = (els.viewerId.value || '').trim() || ('user-' + Math.random().toString(16).slice(2,8));
+      els.viewerId.value = viewer;
+      const tok = await fetch(`/getToken?room=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(viewer)}`).then(r=>r.text());
+
+      // 4) connect to room
+      const wss = wssUrl();
+      room = new LK.Room();
+      await room.connect(wss, tok, { autoSubscribe: true });
+      bindRoomEvents(room);
+      els.btnLeave.disabled = false;
+
+      // 5) enable microphone (will request permission)
+      try {
+        await enableMic();
+        if (audioCtx && audioCtx.state === 'suspended') { await audioCtx.resume(); }
+        els.btnMute.disabled = false;
+      } catch (e) {
+        logln('Could not enable mic, continuing without it', e);
+      }
+
+      els.btnJoin.disabled = true;
+      els.status.textContent = `Connected (${roomName})`;
+      els.dot.classList.add('on');
+
+      // show status
+      await refreshStatus();
+      logln('connected:', roomName, 'as', viewer);
+    }
+
+    async function leaveFlow(){
+      if (!room) return;
+      await call('/summarize_and_save', 'POST');
+      await updateStats();
+      try { await room.disconnect(); } catch(e){}
+      room = null; micEnabled = false;
+      els.btnJoin.disabled = false; els.btnLeave.disabled = true; els.btnMute.disabled = true;
+      els.btnMute.textContent = 'Mic: On';
+      els.status.textContent = 'Disconnected';
+      els.dot.classList.remove('on');
+      cancelAnimationFrame(rafId);
+      els.viz.getContext('2d').clearRect(0,0,els.viz.width, els.viz.height);
+      els.blob.style.transform = 'scale(0.9)';
+      logln('disconnected');
+    }
+
+    async function toggleMic(){
+      if (!room) return;
+      micEnabled = !micEnabled;
+      try{
+        if (room.localParticipant.setMicrophoneEnabled) {
+          await room.localParticipant.setMicrophoneEnabled(micEnabled);
+        } else {
+          // simple approach: publish/unpublish all local audio tracks
+          for (const p of room.localParticipant.audioTracks.values()) {
+            if (micEnabled && p.isMuted) await p.unmute();
+            if (!micEnabled && !p.isMuted) await p.mute();
+          }
+        }
+      }catch(e){ logln('toggle mic err', e); }
+      els.btnMute.textContent = micEnabled ? 'Mic: On' : 'Mic: Off';
+    }
+
+    async function refreshStatus(){
+      const q = new URLSearchParams({ room: els.room.value });
+      const r = await call('/agent_status?' + q.toString(), 'GET');
+      showStatus(r.json || r.text);
+    }
+
+    async function updateStats() {
+        const response = await call("/get_stats");
+        if (response.ok) {
+            els.llm_calls.textContent = response.json.llm_calls;
+            els.db_writes.textContent = response.json.db_writes;
+        }
+    }
+
+    // bindings
+    els.btnJoin.onclick = joinFlow;
+    els.btnLeave.onclick = leaveFlow;
+    els.btnMute.onclick = toggleMic;
+    els.btnRefresh.onclick = refreshStatus;
+    els.btnGetStats.onclick = updateStats;
+
+    window.addEventListener('beforeunload', () => {
+        if (room) {
+            navigator.sendBeacon('/clear_conversation', new Blob([JSON.stringify({})], { type: 'application/json' }));
+        }
+    });
+
+    // populate from URL
+    const qp = new URLSearchParams(location.search);
+    if (qp.get('room')) els.room.value = qp.get('room');
+    if (qp.get('agent')) els.agentId.value = qp.get('agent');
+    if (qp.get('id')) els.viewerId.value = qp.get('id');
+  </script>
+</body>
+</html>
